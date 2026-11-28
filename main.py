@@ -44,7 +44,7 @@ def run_tests():
     print("  MargDarshak — Logic Tests (no camera required)")
     print("="*55 + "\n")
     os.system(f"{sys.executable} tests/test_detector.py")
-    os.system(f"{sys.executable} tests/test_pipeline.py")
+    os.system(f"{sys.executable} tests/test_vision_pipeline.py")
 
 
 # ════════════════════════════════════════════════════
