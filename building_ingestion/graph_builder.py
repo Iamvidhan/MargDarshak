@@ -124,6 +124,17 @@ def build_navigation_graph(
             observations = [item for item in floor.label_observations if item.region_id == region_id]
             point = observations[0].detection.center if observations else _center(region)
             region.access_node_id = grid[min(grid, key=lambda candidate: (dist(point, candidate), candidate))]
+        if region_id in semantic.provisional_regions:
+            used = set()
+            for item in floor.label_observations:
+                if item.region_id != region_id:
+                    continue
+                point = item.detection.center
+                node_id = next((key for key in _visible_neighbors(point, grid, mask, spacing)
+                                if key not in used and dist(point, nodes[key].point) <= 2 * spacing), None)
+                if node_id is not None:
+                    item.anchor_node_id = node_id
+                    used.add(node_id)
         grids[region_id] = grid
 
     def attach(node_id, point, region_id, kind, source):

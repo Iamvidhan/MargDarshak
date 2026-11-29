@@ -2,11 +2,11 @@ export type Point = [number, number];
 export type NavNode = { node_id: string; floor_id: string; x: number; y: number; type: string; region_id: string; source: string };
 export type Edge = { source: string; target: string; floor_id: string | null; type: string; cost: number; accessible: boolean | null };
 export type Floor = { floor_id: string; level: number; name: string; width: number; height: number; metres_per_pixel: number | null; extraction_status: string;
-  label_observations: { status: string; detection: { text: string; confidence: number; box: [number, number, number, number] } }[] };
+  label_observations: { status: string; region_id?: string | null; anchor_node_id?: string | null; detection: { text: string; confidence: number; box: [number, number, number, number] } }[] };
 export type Region = { region_id: string; floor_id: string; type: string; polygon: Point[]; label: string | null; aliases: string[]; access_node_id: string | null };
-export type Portal = { portal_id: string; floor_id: string; type: string; review_status: string; traversal: { available: boolean }; segment: [Point, Point] };
+export type Portal = { portal_id: string; floor_id: string; type: string; review_status: string; confidence?: number | null; traversal: { available: boolean }; segment: [Point, Point] };
 export type Building = { building_id: string; name: string; schema_version: string; floors: Floor[]; regions: Region[]; portals: Portal[];
-  navigation_nodes: NavNode[]; navigation_edges: Edge[]; extraction_warnings: { code: string; message: string; severity: string }[] };
+  navigation_nodes: NavNode[]; navigation_edges: Edge[]; extraction_warnings: { code: string; message: string; severity: string; floor_id?: string | null }[] };
 export type Route = { cost: number; cost_unit: string; assurance: string; floor_paths: { floor_id: string; points: Point[] }[];
   floor_transitions: { connection_id: string; type: string; from_floor_id: string; to_floor_id: string }[];
   steps: { action: string; instruction: string; floor_id: string; distance: number | null; distance_unit: 'm' | 'px' | null }[] };
@@ -14,7 +14,7 @@ export type ApiError = { code: string; message: string; issues?: string[] };
 export type RoutingRequest = { start: string; destination: string; preferences: { avoid_stairs?: boolean; wheelchair_accessible: boolean } };
 export type Scenario = { id: string; name: string };
 export type Job = { status: 'queued' | 'running' | 'ready' | 'failed'; stage: string; history: string[]; building_id?: string;
-  validation?: unknown; disconnected?: Record<string, string[]>; elapsed_ms?: number; error?: ApiError;
+  validation?: unknown; components?: Record<string, string[][]>; wall_counts?: Record<string, number>; disconnected?: Record<string, string[]>; elapsed_ms?: number; error?: ApiError;
   scenario?: { passed: boolean; observed: string; elapsed_ms?: number; route?: Route; request?: RoutingRequest; error?: ApiError } };
 export type Trace = { method: string; path: string; status: number; elapsed: number; request: unknown; response: unknown };
 type ExportFloor = { floor: number; nodes: { id: string; name: string; type: string; x: number; y: number }[];
@@ -55,3 +55,13 @@ export function checkExport(value: ExportGraph, internal: Building): string[] {
   });
   return issues;
 }
+
+export type ObjectDetection = { id: string; label: string; confidence: number; box: [number, number, number, number];
+  polygon: Point[] | null; floor_id: string; source: string };
+type GraphCounts = { node_count: number; edge_count: number; weak_components: number };
+export type ObjectReport = { model: string; device: string; inference_ms: number; detections: ObjectDetection[];
+  proposals: { detection_id: string; region_id?: string | null; kind: string; reason: string;
+    polygon?: Point[] | null; candidate_id?: string | null }[];
+  room_types: { region_id: string; type: string; verified: boolean; ocr_labels: string[]; object_ids: string[] }[];
+  reviews: Record<string, 'approved' | 'rejected'>;
+  opencv_graph: GraphCounts; current_graph: GraphCounts };

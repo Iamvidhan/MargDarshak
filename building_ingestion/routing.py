@@ -4,6 +4,7 @@ from math import fsum
 import networkx as nx
 from pydantic import ValidationError
 
+from .architectural import location_text
 from .errors import NavigationError
 from .instructions import _route_instructions
 from .ocr import normalize_label
@@ -17,7 +18,11 @@ def _resolve(building, location, role):
     regions = {region.region_id: region for region in building.regions}
     token = location.strip()
     if token in regions:
-        return regions[token]
+        return regions[token], regions[token].access_node_id
+
+    node = next((node for node in building.navigation_nodes if node.node_id == token), None)
+    if node is not None:
+        return regions[node.region_id], node.node_id
 
     normalized = normalize_label(token)
     matches = {
@@ -25,17 +30,27 @@ def _resolve(building, location, role):
         for region in regions.values()
         if any(normalize_label(alias) == normalized for alias in ([region.label] if region.label else []) + region.aliases)
     }
+    anchors = {}
     for floor in building.floors:
         for observation in floor.label_observations:
+            if observation.anchor_node_id:
+                if token == observation.anchor_node_id:
+                    return regions[observation.region_id], observation.anchor_node_id
+                if location_text(observation.detection.text) == location_text(token) and location_text(token):
+                    anchors[observation.anchor_node_id] = observation.region_id
             if observation.status == "ambiguous" and normalize_label(observation.detection.text) == normalized:
                 matches.update(observation.candidates)
-    if len(matches) > 1:
+    if len(anchors) == 1 and matches <= set(anchors.values()):
+        node_id, region_id = next(iter(anchors.items()))
+        return regions[region_id], node_id
+    if len(matches) > 1 or anchors:
         raise NavigationError(
             "AMBIGUOUS_LOCATION", f"The {role} {location!r} matches multiple regions.",
-            candidate_ids=sorted(matches),
+            candidate_ids=sorted(matches | anchors.keys()),
         )
     if matches:
-        return regions[matches.pop()]
+        region = regions[matches.pop()]
+        return region, region.access_node_id
     raise NavigationError("UNKNOWN_LOCATION", f"Unknown {role} {location!r}.")
 
 
@@ -49,13 +64,13 @@ def find_route(
         prefs = RoutePreferences.model_validate(preferences or {})
     except ValidationError as exc:
         raise NavigationError("SCHEMA_INVALID", f"Invalid route preferences: {exc}") from exc
-    origin = _resolve(building, start, "start")
-    target = _resolve(building, destination, "destination")
-    if origin.access_node_id is None or target.access_node_id is None:
+    origin, origin_node = _resolve(building, start, "start")
+    target, target_node = _resolve(building, destination, "destination")
+    if origin_node is None or target_node is None:
         raise NavigationError(
             "EXTRACTION_REVIEW_REQUIRED",
             "The start or destination lacks an approved navigation waypoint.",
-            issues=[region.region_id for region in (origin, target) if region.access_node_id is None],
+            issues=[region.region_id for region, node in ((origin, origin_node), (target, target_node)) if node is None],
         )
     verticals = {item.connection_id: item for item in building.vertical_connections}
 
@@ -72,13 +87,17 @@ def find_route(
     try:
         # Vertical links and reviewed relative costs have no common spatial
         # lower bound. Zero is admissible for every supported cost profile.
-        path = nx.astar_path(view, origin.access_node_id, target.access_node_id, heuristic=None, weight="cost")
+        path = nx.astar_path(view, origin_node, target_node, heuristic=None, weight="cost")
     except nx.NetworkXNoPath as exc:
-        if prefs.wheelchair_accessible and nx.has_path(graph, origin.access_node_id, target.access_node_id):
+        if prefs.wheelchair_accessible and nx.has_path(graph, origin_node, target_node):
             raise NavigationError(
                 "ACCESSIBLE_ROUTE_UNAVAILABLE", "No route uses only confirmed accessible connections.",
             ) from exc
-        raise NavigationError("NO_ROUTE", "No route connects these locations with the requested preferences.") from exc
+        if not nx.has_path(graph.to_undirected(as_view=True), origin_node, target_node):
+            reason = "Locations are in disconnected graph components. Review the intervening openings."
+        else:
+            reason = "Edge directions or selected routing constraints prevent this route."
+        raise NavigationError("NO_ROUTE", reason) from exc
 
     floors = {floor.floor_id: floor for floor in building.floors}
     floor_paths = []

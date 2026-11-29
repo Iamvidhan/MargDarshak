@@ -1,10 +1,11 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import cv2
 import numpy as np
 from pydantic import Field
 
+from .architectural import enclosure_barriers, location_text
 from .corrections import FloorCorrection
 from .errors import NavigationError
 from .geometry import MAX_REGION_MASK_PIXELS, pixel_is_set, polygon_mask, segment_pixels, validate_polygon
@@ -23,6 +24,7 @@ PALETTE = {
 
 class SemanticConfig(Model):
     convention: Literal["unclassified", "tinted_v1"] = "unclassified"
+    architectural_fallback: bool = False
     minimum_region_pixels: int = Field(default=150, ge=4)
     label_proximity_px: float = Field(default=12, ge=0, le=100)
 
@@ -39,6 +41,7 @@ class SemanticMap:
     region_masks: dict[str, np.ndarray]
     warnings: list[ExtractionWarning]
     corrections: FloorCorrection
+    provisional_regions: frozenset[str] = frozenset()
 
 
 def _solid_shape(mask: np.ndarray) -> list[Pixel] | None:
@@ -192,9 +195,14 @@ def _label_overrides(detections, regions, correction):
     return overrides
 
 
-def _opening_candidates(walls, masks, floor_id):
+def _opening_candidates(walls, masks, floor_id, gap_px=31, probe_px=16, rejected=None):
     candidates = {}
-    for kernel in ((1, 31), (31, 1)):
+
+    def reject(reason):
+        if rejected is not None:
+            rejected[reason] = rejected.get(reason, 0) + 1
+
+    for kernel in ((1, gap_px), (gap_px, 1)):
         axis = 0 if kernel[0] == 1 else 1
         # Closing is used only to propose interruptions in a wall stroke.
         closed = cv2.morphologyEx(walls.astype(np.uint8), cv2.MORPH_CLOSE, np.ones(kernel, np.uint8))
@@ -204,21 +212,25 @@ def _opening_candidates(walls, masks, floor_id):
         for i in range(1, count):
             x, y, w, h, _ = (int(value) for value in stats[i])
             if x == 0 or y == 0 or x + w == width or y + h == height:
+                reject('image boundary')
                 continue
             if (axis == 0 and w < max(5, h)) or (axis == 1 and h < max(5, w)):
+                reject('gap too small or inconsistent with wall direction')
                 continue
             cx, cy = (int(round(value)) for value in centers[i])
             ends = []
             for sign in (-1, 1):
-                for offset in range(2, 17):
+                for offset in range(2, probe_px + 1):
                     point = (cx, cy + sign * offset) if axis == 0 else (cx + sign * offset, cy)
                     matches = [key for key, mask in masks.items() if pixel_is_set(mask, point)]
                     if len(matches) == 1:
                         ends.append((point, matches[0]))
                         break
             if len(ends) != 2 or ends[0][1] == ends[1][1]:
+                reject('no two distinct interior regions')
                 continue
             if any(walls[py, px] for px, py in segment_pixels(ends[0][0], ends[1][0])):
+                reject('crosses detected wall')
                 continue
             portal_id = f"{floor_id}:gap:{axis}:{cx}:{cy}"
             candidates[portal_id] = Portal(
@@ -293,31 +305,88 @@ def extract_semantic_map(
 
     try:
         regions, masks = _detect_regions(result, config, floor_id)
+        palette_empty = config.convention == "tinted_v1" and not any(r.walkable for r in regions.values())
+        fallback = config.architectural_fallback and (config.convention == "unclassified" or palette_empty)
+        virtual = np.zeros_like(result.wall_mask)
+        provisional = set()
+        gap = 31
+        if fallback and not any(change.walkable for change in correction.regions):
+            if palette_empty:
+                warn("TINT_PALETTE_NOT_FOUND", "No walkable regions matched the tint palette. Trying architectural enclosure.")
+            gap = min(161, max(31, int(min(result.width, result.height) * .105) | 1))
+            virtual = enclosure_barriers(result.wall_mask, gap)
+            closed_regions, closed_masks = _detect_regions(
+                replace(result, wall_mask=result.wall_mask | virtual),
+                config.model_copy(update={"convention": "unclassified", "minimum_region_pixels": max(
+                    config.minimum_region_pixels, int(result.wall_mask.size * .0025),
+                )}), floor_id,
+            )
+            # Keep IDs for original drafts readable by existing corrections.
+            regions = {**regions, **closed_regions}
+            masks = {**masks, **closed_masks}
+            for key, region in closed_regions.items():
+                region.type = "room"  # Generic enclosed space, not an inferred room function.
+                region.walkable = True
+                region.review_status = "supported_convention"
+                provisional.add(key)
+            if provisional:
+                warn("PROVISIONAL_GEOMETRY",
+                     "Enclosed geometry is provisional. Inferred barriers and unverified openings require review.")
+            else:
+                warn("NO_ENCLOSED_SPACE",
+                     "Structural strokes do not enclose a usable interior. Supply reviewed walkable polygons.")
         _apply_regions(regions, masks, correction, result.width, result.height)
+        provisional = {key for key in provisional if regions[key].walkable and not
+                       any(c.region_id == key and c.polygon is not None for c in correction.regions)}
+
         blocked = np.zeros_like(result.wall_mask)
         for polygon in correction.blocked_polygons:
             validate_polygon(polygon, result.width, result.height)
             blocked |= polygon_mask(polygon, result.width, result.height)
+        # Inferred barriers exclude pixels from ordinary edges. An explicit
+        # reviewed portal may bridge them, but never a detected or blocked wall.
         forbidden = result.wall_mask | blocked
         walkable_masks = {
-            key: mask & polygon_mask(regions[key].polygon, result.width, result.height) & ~forbidden
+            key: mask & polygon_mask(regions[key].polygon, result.width, result.height) & ~(forbidden | virtual)
             for key, mask in masks.items() if regions[key].walkable
         }
         walkable = np.zeros_like(forbidden)
         for mask in walkable_masks.values():
             walkable |= mask
-        portals = _opening_candidates(result.wall_mask, walkable_masks, floor_id)
+        rejected = {} if provisional else None
+        portals = _opening_candidates(result.wall_mask, walkable_masks, floor_id, gap, 30 if provisional else 16, rejected)
+        for reason, count in (rejected or {}).items():
+            warn("OPENINGS_REJECTED", f"{count} gap fragments rejected: {reason}.", severity="info")
         _apply_portals(portals, correction, regions, walkable_masks, forbidden)
         for portal in portals.values():
             if portal.review_status == "candidate" or not portal.traversal.available or portal.type == "unknown":
                 continue
             for x, y in segment_pixels(*portal.segment):
                 walkable[y, x] = True
+                virtual[y, x] = False
 
         overrides = _label_overrides(ocr_detections, regions, correction)
-        observations = associate_labels(
-            ocr_detections, list(regions.values()), config.label_proximity_px, overrides,
-        )
+        if provisional:
+            confirmed = [region for key, region in regions.items() if key not in provisional and region.walkable]
+            observations = []
+            for detection in ocr_detections:
+                if detection.center in overrides or not location_text(detection.text):
+                    observation = associate_labels([detection], confirmed, config.label_proximity_px, overrides)[0]
+                    if detection.center not in overrides and observation.region_id is None:
+                        warn("OCR_REJECTED_LOCATION", f"{detection.text!r} is not a recognized location label.")
+                    observations.append(observation)
+                    continue
+                matches = [key for key in provisional if pixel_is_set(walkable_masks[key], detection.center)]
+                if len(matches) == 1:
+                    observations.append(LabelObservation(
+                        detection=detection, region_id=matches[0], candidates=matches, status="contained",
+                    ))
+                else:
+                    observations.extend(associate_labels([detection], confirmed, config.label_proximity_px))
+        else:
+            observations = associate_labels(
+                ocr_detections, list(regions.values()), config.label_proximity_px, overrides,
+            )
     except NavigationError:
         raise
     except ValueError as exc:
@@ -357,7 +426,7 @@ def extract_semantic_map(
         warn("NO_OCR_LABELS", "OCR returned no usable labels. Review room names before routing by label.")
 
     status = "review_required"
-    if walkable.any() and not has_pending_portals and all(r.review_status != "candidate" for r in regions.values()):
+    if walkable.any() and not provisional and not has_pending_portals and all(r.review_status != "candidate" for r in regions.values()):
         if correction.reviewed:
             status = "reviewed"
         elif config.convention == "tinted_v1":
@@ -369,6 +438,6 @@ def extract_semantic_map(
         label_observations=observations,
     )
     return SemanticMap(
-        floor, list(regions.values()), list(portals.values()), result.wall_mask, blocked, walkable,
-        ~(forbidden | walkable), walkable_masks, warnings, correction,
+        floor, list(regions.values()), list(portals.values()), result.wall_mask, blocked | virtual, walkable,
+        ~(forbidden | virtual | walkable), walkable_masks, warnings, correction, frozenset(provisional),
     )

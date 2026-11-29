@@ -124,3 +124,21 @@ uses image pixels, and instructions show metres only where the engine has a
 measured scale. Unknown openings remain non-traversable. The agreed consumer
 graph exposes horizontal arcs only. The internal building and route APIs
 retain vertical transitions and accessibility information.
+
+Unclassified uploads can produce a provisional graph when the wall mask encloses
+usable space. Use **Walkable** to inspect the mask and **OCR** to review accepted
+and rejected route labels. The wall count is the number of connected wall-mask
+components, rather than a count of architectural wall segments. Candidate openings
+remain excluded until a corrections file confirms them. See the
+[ingestion guide](../docs/ingestion.md) for the fallback and correction behavior.
+
+### Review an opening
+
+Open **Openings** and approve a candidate only after inspecting the drawing,
+or use **Mark doorway** to click one walkable pixel on each side of a visible
+door. Use the zoom controls to position the endpoints. Confirming rebuilds a
+new job with the existing correction schema and validates the crossing against
+the detected walls and blocked areas. Failed corrections keep the current graph.
+**Export corrections** downloads the accumulated annotations. Select a graph
+component to inspect its nodes, or select a node on the canvas for precise
+routing by graph ID. Inferred openings require explicit approval.

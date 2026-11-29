@@ -89,3 +89,79 @@ for (const scenario of ['obstacle', 'stairs', 'lift', 'invalid', 'review']) {
     expect(result.scenario.passed, result.scenario.observed).toBe(true);
   });
 }
+
+test('real architectural upload produces provisional routes and diagnostics', async ({ page }) => {
+  await page.goto('/');
+  await page.getByLabel('Floor plan file').setInputFiles('../tests/fixtures/architectural-upload.jpg');
+  await page.getByLabel('Building name').fill('Architectural regression');
+  await page.getByLabel('Drawing convention').selectOption('tinted_v1');
+  await page.getByRole('button', { name: 'Run ingestion' }).click();
+  await expect(page.getByRole('heading', { name: 'Architectural regression' })).toBeVisible({ timeout: 35_000 });
+  const maskResponse = page.waitForResponse(response => response.url().endsWith('/images/f1/free'));
+  await page.getByRole('button', { name: 'Walkable', exact: true }).click();
+  const mask = await maskResponse;
+  expect(mask.ok()).toBe(true);
+  const pixels = await page.evaluate(async (url) => {
+    const bitmap = await createImageBitmap(await (await fetch(url)).blob());
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const context = canvas.getContext('2d')!;
+    context.drawImage(bitmap, 0, 0);
+    const data = context.getImageData(0, 0, bitmap.width, bitmap.height).data;
+    let white = 0;
+    for (let i = 0; i < data.length; i += 4) if (data[i] === 255) white++;
+    return { width: bitmap.width, height: bitmap.height, white, total: data.length / 4, corner: data[0] };
+  }, mask.url());
+  expect([pixels.width, pixels.height]).toEqual([1554, 1254]);
+  expect(pixels.white / pixels.total).toBeGreaterThan(.15);
+  expect(pixels.white / pixels.total).toBeLessThan(.30);
+  expect(pixels.corner).toBe(0);
+  await expect(page.getByText(/TINT_PALETTE_NOT_FOUND/)).toBeVisible();
+  await expect(page.getByText(/Provisional interior\./)).toBeVisible();
+  await expect(page.getByText(/wall components · \d+ OCR labels/)).toBeVisible();
+  await page.getByLabel('Source', { exact: true }).fill('DINING');
+  await page.getByLabel('Destination', { exact: true }).fill('LIVING ROOM');
+  await page.getByRole('button', { name: 'Calculate route' }).click();
+  await expect(page.getByText('You have arrived at LIVING ROOM.')).toBeVisible({ timeout: 15_000 });
+  await page.getByLabel('Destination', { exact: true }).fill('BEDROOM');
+  await page.getByRole('button', { name: 'Calculate route' }).click();
+  await expect(page.getByRole('alert')).toContainText('NO_ROUTE');
+});
+
+test('approve a marked bedroom doorway on the actual uploaded plan and export', async ({ page, request }) => {
+  await page.goto('/');
+  await page.getByLabel('Floor plan file').setInputFiles('../tests/fixtures/architectural-upload.jpg');
+  const loaded = page.waitForResponse(response => /\/api\/testing\/buildings\/\w+$/.test(response.url()));
+  await page.getByRole('button', { name: 'Run ingestion' }).click();
+  const building = await (await request.get((await loaded).url())).json();
+  const observations = building.floors[0].label_observations;
+  const room = (name: string) => observations.find((o: { detection: { text: string } }) => o.detection.text === name).region_id;
+  const door = building.portals.find((p: { region_ids: string[] }) =>
+    p.region_ids.includes(room('BEDROOM')) && p.region_ids.includes(room('DINING')));
+  expect(door).toBeTruthy();
+  await page.getByRole('button', { name: 'Openings', exact: true }).click();
+  await page.getByRole('button', { name: 'Mark doorway', exact: true }).click();
+  const canvas = page.getByLabel('Interactive floor plan');
+  await canvas.scrollIntoViewIfNeeded();
+  const box = (await canvas.boundingBox())!;
+  const { width, height } = building.floors[0];
+  const scale = Math.min(box.width / width, box.height / height) * .83;
+  for (const [x, y] of door.segment) {
+    await page.mouse.click(box.x + (box.width - width * scale) / 2 + (x + .5) * scale,
+      box.y + (box.height - height * scale) / 2 + (y + .5) * scale);
+  }
+  await expect(page.getByText(/2\/2 marked/)).toBeVisible();
+  await page.getByRole('button', { name: 'Confirm marked doorway' }).click();
+  await expect(page.getByText(/1 accepted/)).toBeVisible({ timeout: 35_000 });
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Export corrections' }).click();
+  expect((await download).suggestedFilename()).toBe('corrections.json');
+  await page.getByLabel('Source', { exact: true }).fill('DINING');
+  await page.getByLabel('Destination', { exact: true }).fill('BEDROOM');
+  await page.getByRole('button', { name: 'Calculate route' }).click();
+  await expect(page.getByText('You have arrived at BEDROOM.', { exact: true })).toBeVisible({ timeout: 15_000 });
+  const buildingDownload = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Download building' }).click();
+  expect((await buildingDownload).suggestedFilename()).toBe('building.json');
+  await page.getByRole('button', { name: 'Check graph export' }).click();
+  await expect(page.getByText(/Graph contract verified/)).toBeVisible({ timeout: 15_000 });
+});

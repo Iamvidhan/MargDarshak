@@ -165,7 +165,10 @@ def _route_instructions(route: RouteResult, building: Building, context: Validat
 
     destination = regions[route.destination_id]
     last = graph.nodes[route.node_path[-1]]["record"]
-    label = destination.label or destination.region_id
+    label = next(
+        (o.detection.text.rstrip(" .:") for o in floors[last.floor_id].label_observations if o.anchor_node_id == last.node_id),
+        destination.label or destination.region_id,
+    )
     text = f"You are already at {label}." if len(route.node_path) == 1 else f"You have arrived at {label}."
     steps.append(RouteStep(
         action="arrive", instruction=text, floor_id=last.floor_id, start_node_id=last.node_id,

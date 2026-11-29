@@ -81,3 +81,31 @@ For multi-floor routing, declare `stairs_landing` or `elevator_landing` waypoint
 Unclassified drawings, thin or fragmented walls, text resembling a wall, unlabeled circulation, and low image quality may need additional review. Pixel-based sampling can miss narrow or off-grid connections. Try a smaller `graph.grid_spacing_px` or add safe reviewed waypoints. Inputs are limited to 16 million pixels and a 10,000-pixel side. Use a larger grid spacing if a plan exceeds the 75,000-grid-node limit per floor. If the floor's raster region budget is exceeded, use a smaller source image and review corrections in the new pixel coordinates. The CLI accepts nested tuning settings from `--options FILE`.
 
 An approved grid describes a static drawing. Door state, closures and accessible facilities reflect the supplied declarations. The package provides no real-time localization, live heading or environmental sensing. Keep measured scales and accessibility review in the building's annotation workflow.
+
+## Provisional architectural floor plans
+
+The testing dashboard enables `semantic.architectural_fallback` for
+unclassified uploads. Python callers and CLI options can enable the same
+setting. The fallback operates on the structural wall mask. The OCR-cleaned
+image remains a separate input to Tesseract.
+
+The fallback temporarily closes aligned gaps between thick wall strokes to
+find interior regions and discards all components that touch the image border.
+The inferred barrier pixels are excluded from ordinary graph edges and appear
+in the blocked mask. This deliberately treats window and door gaps the same until
+review. Use a candidate portal ID from the Openings tab in an existing corrections
+file to confirm a crossing. An approved portal still has to clear original
+walls and explicitly blocked polygons. Providing explicit walkable region
+corrections takes precedence over automatic enclosure.
+
+Generic room names and room numbers can become location anchors on nearby
+visible grid nodes. A region can contain several distinct anchors, for example
+DINING and LIVING ROOM in an open-plan interior. OCR dimensions and fragments
+remain inspectable and do not get anchors. Each accepted OCR observation can
+carry an optional `anchor_node_id` in internal JSON. Routes still use the
+existing region IDs, ordered node paths, and consumer graph format.
+
+Routes on this geometry carry `review_required` assurance. Open decks,
+incomplete boundaries, tiny regions, and some disconnected rooms may require
+manual drawings or confirmed doorways. The fallback does not infer wheelchair
+accessibility or turn plan dimension labels into a metric scale.

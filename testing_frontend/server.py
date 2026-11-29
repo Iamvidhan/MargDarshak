@@ -1,18 +1,30 @@
 """Local-only dashboard host for the existing navigation API."""
 
+from asyncio import to_thread
 from concurrent.futures import ThreadPoolExecutor
+from os import getenv
 from pathlib import Path
+from shutil import copyfile
+from math import dist
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from uuid import uuid4
 
+import cv2
 import networkx as nx
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel
+from typing import Literal
+
+from pydantic import BaseModel, Field
 
 from building_ingestion import NavigationError, ingest_building, route_from_request
-from building_ingestion.corrections import load_corrections
+from building_ingestion.architectural import enclosure_barriers
+from building_ingestion.corrections import FloorCorrection, PortalCorrection, load_corrections
+from building_ingestion.geometry import pixel_is_set, segment_pixels
+from building_ingestion.object_detection import detect_objects, local_yolo
+from building_ingestion.object_fusion import fuse_objects
+from building_ingestion.schemas import Pixel
 from building_ingestion.fixtures import generate_fixtures
 from building_ingestion.http import create_navigation_router
 from building_ingestion.validation import build_validated_graph
@@ -23,6 +35,10 @@ root = Path(workspace.name)
 workers = ThreadPoolExecutor(max_workers=1)
 jobs = {}
 buildings = {}
+inputs = {}
+object_reports = {}
+object_reviews = {}
+object_baselines = {}
 app.include_router(create_navigation_router(buildings.get))
 
 # Expected outcomes are assertions about fixture routes calculated by the engine.
@@ -88,6 +104,7 @@ def _scenario_result(key, building):
 
 def begin(name, paths, corrections, convention, scenario=None):
     key = paths[0].parent.name
+    inputs[key] = (paths, corrections, convention)
     jobs[key] = {"status": "queued", "stage": "Queued", "history": ["Queued"]}
 
     def run():
@@ -100,21 +117,29 @@ def begin(name, paths, corrections, convention, scenario=None):
         try:
             started = perf_counter()
             building = ingest_building(paths, key, corrections, {
-                "name": name, "semantic": {"convention": convention},
+                "name": name, "semantic": {"convention": convention, "architectural_fallback": True},
                 "debug_directory": paths[0].parent / "debug", "on_stage": update,
             })
             context = build_validated_graph(building)
             # Highlight nodes outside each floor's largest weak component.
             disconnected = {}
+            wall_counts = {}
+            components = {}
             for floor in building.floors:
+                wall_counts[floor.floor_id] = cv2.connectedComponents(
+                    context.wall_masks[floor.floor_id].astype("uint8"), connectivity=8,
+                )[0] - 1
                 nodes = [n.node_id for n in building.navigation_nodes if n.floor_id == floor.floor_id]
-                largest = max(nx.weakly_connected_components(context.graph.subgraph(nodes)), key=len, default=set())
+                groups = sorted(nx.weakly_connected_components(context.graph.subgraph(nodes)),
+                                key=lambda group: (-len(group), min(group)))
+                components[floor.floor_id] = [sorted(group) for group in groups]
+                largest = groups[0] if groups else set()
                 disconnected[floor.floor_id] = [node for node in nodes if node not in largest]
             result = _scenario_result(scenario, building) if scenario else None
             buildings[key] = building
             jobs[key] = {"status": "ready", "stage": "Complete", "history": [*history, "Complete"],
                          "building_id": key, "validation": context.report.model_dump(mode="json"),
-                         "disconnected": disconnected, "scenario": result,
+                         "disconnected": disconnected, "components": components, "wall_counts": wall_counts, "scenario": result,
                          "elapsed_ms": round((perf_counter() - started) * 1000, 1)}
         except NavigationError as exc:
             jobs[key] = {"status": "failed", "stage": history[-1], "history": history,
@@ -206,3 +231,161 @@ async def image(key: str, floor_id: str, layer: str):
     if floor and layer in {"ocr", "ink", "walls", "blocked", "free", "unknown"}:
         return FileResponse(root / key / "debug" / f"{floor_id}-{layer}.png")
     return error("IMAGE_NOT_FOUND", "The requested diagnostic layer is unavailable.", 404)
+
+
+class DoorReview(BaseModel):
+    floor_id: str
+    candidate_id: str | None = None
+    segment: tuple[Pixel, Pixel] | None = None
+
+
+@app.get("/api/testing/buildings/{key}/corrections")
+async def corrections_export(key: str):
+    if key not in buildings:
+        return error("BUILDING_NOT_FOUND", "Load a building first.", 404)
+    return inputs[key][1].model_dump(mode="json", exclude_unset=True)
+
+
+@app.post("/api/testing/buildings/{key}/doors", status_code=202)
+async def review_door(key: str, request: DoorReview):
+    building = buildings.get(key)
+    if building is None:
+        return error("BUILDING_NOT_FOUND", "Load a building first.", 404)
+    floor = next((floor for floor in building.floors if floor.floor_id == request.floor_id), None)
+    if floor is None or bool(request.candidate_id) == bool(request.segment):
+        return error("INVALID_OPENING", "Choose a candidate or mark two endpoints on a valid floor.")
+    if request.candidate_id:
+        candidate = next((p for p in building.portals if p.portal_id == request.candidate_id
+                          and p.floor_id == floor.floor_id and p.review_status == "candidate"), None)
+        if candidate is None:
+            return error("INVALID_OPENING", "The opening candidate is unavailable.")
+        change = PortalCorrection(portal_id=candidate.portal_id, type="door",
+                                  segment=candidate.segment, region_ids=candidate.region_ids)
+    else:
+        segment = request.segment
+        graph = build_validated_graph(building)
+        masks = {r.region_id: graph.region_masks[r.region_id] for r in building.regions
+                 if r.floor_id == floor.floor_id and r.region_id in graph.region_masks}
+        sides = [[region for region, mask in masks.items() if pixel_is_set(mask, point)] for point in segment]
+        if any(len(side) != 1 for side in sides) or sides[0] == sides[1]:
+            return error("INVALID_OPENING", "Mark one walkable point on each side of the doorway.")
+        walls = graph.wall_masks[floor.floor_id]
+        gap = min(161, max(31, int(min(floor.width, floor.height) * .105) | 1))
+        if dist(*segment) > gap:
+            return error("INVALID_OPENING", "Mark the two sides closer to the doorway.")
+        barriers = enclosure_barriers(walls, gap)
+        first, second = sides[0][0], sides[1][0]
+        for x, y in segment_pixels(*segment):
+            if walls[y, x]:
+                return error("INVALID_OPENING", "Marked segment crosses a detected wall.")
+            if not (masks[first][y, x] or masks[second][y, x] or barriers[y, x]):
+                return error("INVALID_OPENING", "Marked segment leaves the interior or its inferred boundary.")
+        change = PortalCorrection(portal_id=f"manual-{uuid4().hex}", type="door",
+                                  segment=segment, region_ids=(first, second))
+
+    corrections, target = editable_corrections(key, building, floor.floor_id)
+    target.portals = [p for p in target.portals if p.portal_id != change.portal_id] + [change]
+    return rebuild(key, building, corrections)
+
+
+def editable_corrections(key, building, floor_id):
+    corrections = inputs[key][1].model_copy(deep=True)
+    if not corrections.floors:
+        corrections.floors = [FloorCorrection(floor_id=f.floor_id, level=f.level, name=f.name,
+                                              metres_per_pixel=f.metres_per_pixel) for f in building.floors]
+    return corrections, next(f for f in corrections.floors if f.floor_id == floor_id)
+
+
+def rebuild(key, building, corrections):
+    paths, _, convention = inputs[key]
+    directory = root / uuid4().hex
+    directory.mkdir()
+    new_paths = [directory / path.name for path in paths]
+    for path, new_path in zip(paths, new_paths):
+        copyfile(path, new_path)
+    return begin(building.name, new_paths, corrections, convention)
+
+
+class ObjectQuery(BaseModel):
+    floor_id: str
+    confidence: float = Field(default=.25, ge=.01, le=1)
+    tiled: bool = True
+
+
+class ObjectReview(BaseModel):
+    floor_id: str
+    detection_id: str
+    action: Literal["approve", "reject"]
+
+
+def graph_summary(key):
+    validation = jobs[key]["validation"]
+    return {field: validation[field] for field in ("node_count", "edge_count", "weak_components")}
+
+
+@app.post("/api/testing/buildings/{key}/objects")
+async def analyze_objects(key: str, query: ObjectQuery):
+    building = buildings.get(key)
+    floor = next((f for f in building.floors if f.floor_id == query.floor_id), None) if building else None
+    if floor is None:
+        return error("FLOOR_NOT_FOUND", "Select a loaded floor.", 404)
+    weights = getenv("MARG_YOLO_WEIGHTS")
+    if not weights:
+        return error("DETECTOR_UNAVAILABLE", "Optional YOLO is disabled. Configure MARG_YOLO_WEIGHTS.", 503)
+
+    def analyze():
+        provider, device = local_yolo(weights, getenv("MARG_YOLO_DEVICE", "auto"))
+        image = cv2.imread(floor.image_path, cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+        if image is None or image.shape[:2] != (floor.height, floor.width):
+            raise ValueError("The source image dimensions no longer match the floor.")
+        started = perf_counter()
+        detections = detect_objects(image, query.floor_id, provider, source=Path(weights).name,
+                                    confidence=query.confidence, tile_size=640 if query.tiled else None)
+        elapsed_ms = (perf_counter() - started) * 1000
+        report = fuse_objects(building, floor, detections, build_validated_graph(building))
+        current = graph_summary(key)
+        return {**report, "detections": [d.model_dump(mode="json") for d in detections],
+                "model": Path(weights).name, "device": device, "inference_ms": round(elapsed_ms, 1),
+                "opencv_graph": object_baselines.get(key, current), "current_graph": current}
+
+    try:
+        report = await to_thread(analyze)
+    except (FileNotFoundError, RuntimeError, ImportError) as exc:
+        return error("DETECTOR_UNAVAILABLE", str(exc), 503)
+    except Exception:
+        import logging
+        logging.exception("Local object detection failed")
+        return error("DETECTOR_FAILED", "Check the local checkpoint, device, and backend log.")
+    report["reviews"] = object_reviews.get(key, {})
+    object_reports[key, query.floor_id] = report
+    return report
+
+
+@app.post("/api/testing/buildings/{key}/objects/review")
+async def review_object(key: str, request: ObjectReview):
+    building = buildings.get(key)
+    report = object_reports.get((key, request.floor_id))
+    proposal = next((p for p in report["proposals"] if p["detection_id"] == request.detection_id), None) if report else None
+    if building is None or proposal is None:
+        return error("OBJECT_NOT_FOUND", "Run detection on this floor first.", 404)
+    decisions = object_reviews.setdefault(key, {})
+    if request.action == "reject":
+        decisions[request.detection_id] = "rejected"
+        return {"review": "rejected"}
+    if decisions.get(request.detection_id) == "approved":
+        return error("ALREADY_APPROVED", "This detection already has a correction.")
+    if proposal.get("candidate_id"):
+        result = await review_door(key, DoorReview(floor_id=request.floor_id, candidate_id=proposal["candidate_id"]))
+    elif proposal.get("polygon"):
+        corrections, floor = editable_corrections(key, building, request.floor_id)
+        floor.blocked_polygons.append([tuple(point) for point in proposal["polygon"]])
+        # Assignment marks the field as set for corrections export.
+        floor.blocked_polygons = list(floor.blocked_polygons)
+        result = rebuild(key, building, corrections)
+    else:
+        return error("UNVALIDATED_OBJECT", proposal["reason"])
+    if isinstance(result, dict):
+        job_id = result["job_id"]
+        object_baselines[job_id] = report["opencv_graph"]
+        object_reviews[job_id] = {**decisions, request.detection_id: "approved"}
+    return result

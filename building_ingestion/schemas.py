@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from math import isfinite
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_serializer, model_validator
 
 SCHEMA_VERSION = "1.0"
 TOOL_VERSION = "1.0.0"
@@ -63,8 +63,16 @@ class OCRDetection(Model):
 class LabelObservation(Model):
     detection: OCRDetection
     region_id: Identifier | None = None
+    anchor_node_id: Identifier | None = None
     candidates: list[Identifier] = Field(default_factory=list)
     status: Literal["contained", "nearby", "ambiguous", "unassociated", "reviewed"]
+
+    @model_serializer(mode="wrap")
+    def serialize_observation(self, handler):
+        payload = handler(self)
+        if self.anchor_node_id is None:
+            payload.pop("anchor_node_id", None)
+        return payload
 
 
 class Floor(Model):

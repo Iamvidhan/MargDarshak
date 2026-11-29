@@ -23,6 +23,9 @@ const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
   if (path.endsWith('/scenarios')) return response([{ id: 'simple', name: 'Simple floor' }]);
   if (path.endsWith('/upload') || path.endsWith('/demo')) return response({ job_id: 'job' }, 202);
   if (path.endsWith('/job')) return response({ status: 'ready', stage: 'Complete', history: ['OCR', 'Complete'], building_id: 'b' });
+  if (path.endsWith('/objects')) return response({
+    error: { code: 'DETECTOR_UNAVAILABLE', message: 'Optional YOLO is disabled.' },
+  }, 503);
   if (path.endsWith('/graph')) return response(exported);
   if (path.endsWith('/route')) {
     const input = JSON.parse(String(init?.body));
@@ -99,4 +102,13 @@ test('reports a disconnected backend', async () => {
   render(<App />);
   expect(await screen.findByText('Backend offline')).toBeTruthy();
   expect(screen.getByRole('alert').textContent).toContain('Connection refused');
+});
+
+test('an unavailable optional detector leaves the building and backend usable', async () => {
+  await load();
+  fireEvent.click(screen.getByRole('button', { name: /^Objects$/ }));
+  fireEvent.click(screen.getByRole('button', { name: 'Run local YOLO' }));
+  expect((await screen.findByRole('alert')).textContent).toContain('DETECTOR_UNAVAILABLE');
+  expect(screen.getByText('Backend connected')).toBeTruthy();
+  expect(screen.getByRole('heading', { name: building.name })).toBeTruthy();
 });

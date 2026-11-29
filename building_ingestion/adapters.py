@@ -29,6 +29,8 @@ def export_building_graph(building: Building) -> dict:
         key: {"floor": floor.level, "nodes": [], "connections": [], "node_distances_m": {}}
         for key, floor in floors.items()
     }
+    anchor_labels = {o.anchor_node_id: o.detection.text for floor in building.floors
+                     for o in floor.label_observations if o.anchor_node_id}
     entrance_nodes = set()
     for edge in building.navigation_edges:
         if edge.type == "doorway" and portals[edge.portal_id].type == "entrance":
@@ -36,7 +38,8 @@ def export_building_graph(building: Building) -> dict:
 
     for node in building.navigation_nodes:
         region = regions[node.region_id]
-        anchor = node.node_id == region.access_node_id
+        label = anchor_labels.get(node.node_id, region.label)
+        anchor = node.node_id == region.access_node_id or node.node_id in anchor_labels
         node_type = "waypoint"
         name = node.node_id
         if node.node_id in entrance_nodes:
@@ -50,12 +53,12 @@ def export_building_graph(building: Building) -> dict:
         elif anchor and region.type == "room":
             types = {
                 ROOM_LABEL_TYPES[normalized]
-                for label in [region.label, *region.aliases] if label
+                for label in [label, *region.aliases] if label
                 if (normalized := normalize_label(label)) in ROOM_LABEL_TYPES
             }
             node_type = types.pop() if len(types) == 1 else "room"
-        if (anchor or node_type in ("stairs", "lift", "entrance")) and region.label:
-            name = region.label
+        if (anchor or node_type in ("stairs", "lift", "entrance")) and label:
+            name = label
         output[node.floor_id]["nodes"].append({
             "id": node.node_id, "type": node_type, "name": name, "x": node.x, "y": node.y,
         })

@@ -153,6 +153,10 @@ def build_validated_graph(building: Building) -> ValidatedGraph:
     graph = nx.DiGraph()
     for floor in floors.values():
         for observation in floor.label_observations:
+            if observation.anchor_node_id is not None:
+                anchor = nodes.get(observation.anchor_node_id)
+                if anchor is None or anchor.floor_id != floor.floor_id or anchor.region_id != observation.region_id:
+                    _invalid("A location anchor must belong to its observation's region and floor.")
             x, y, w, h = observation.detection.box
             confirmed = [observation.region_id] if observation.region_id else []
             if x + w > floor.width or y + h > floor.height or any(

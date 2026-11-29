@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent } from 'react';
-import type { Building, Floor, NavNode, Point, Route } from './contracts';
+import type { Building, Floor, NavNode, ObjectDetection, Point, Route } from './contracts';
 
-export const stages = ['Original', 'Preprocessed', 'Walls', 'OCR', 'Openings', 'Semantics', 'Graph', 'Validation'] as const;
+export const stages = ['Original', 'Preprocessed', 'Walls', 'Walkable', 'OCR', 'Openings', 'Objects', 'Semantics', 'Graph', 'Validation'] as const;
 export type Stage = typeof stages[number];
 export type Layers = { walls: boolean; labels: boolean; nodes: boolean; edges: boolean };
 type Props = { building: Building; floor: Floor; stage: Stage; layers: Layers; selected: NavNode | null;
-  onSelect: (node: NavNode) => void; route: Route | null; disconnected: string[] };
+  onSelect: (node: NavNode) => void; route: Route | null; disconnected: string[]; component?: string[]; objects: ObjectDetection[]; marksPicked: Point[]; onMark?: (point: Point) => void };
 
 function usePlanImage(url: string) {
   const [loaded, setLoaded] = useState<{ url: string; image?: HTMLImageElement }>();
@@ -20,19 +20,21 @@ function usePlanImage(url: string) {
   return loaded?.url === url ? loaded : undefined;
 }
 
-export default function MapView({ building, floor, stage, layers, selected, onSelect, route, disconnected }: Props) {
+export default function MapView({ building, floor, stage, layers, selected, onSelect, route, disconnected, component, objects, marksPicked, onMark }: Props) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const [view, setView] = useState({ x: 0, y: 0, zoom: 1 });
   const [size, setSize] = useState({ width: 720, height: 420 });
   const base = `/api/testing/buildings/${building.building_id}/images/${encodeURIComponent(floor.floor_id)}`;
-  const image = usePlanImage(`${base}/${stage === 'Preprocessed' ? 'ocr' : 'original'}`);
+  const image = usePlanImage(`${base}/${stage === 'Preprocessed' ? 'ocr' : stage === 'Walkable' ? 'free' : 'original'}`);
+  const provisional = building.extraction_warnings.some(w => w.floor_id === floor.floor_id && w.code === 'PROVISIONAL_GEOMETRY');
   const marks = useMemo(() => {
-    const nodes = building.navigation_nodes.filter(n => n.floor_id === floor.floor_id);
+    const members = component && new Set(component);
+    const nodes = building.navigation_nodes.filter(n => n.floor_id === floor.floor_id && (!members || members.has(n.node_id)));
     const index = new Map(nodes.map(n => [n.node_id, n]));
     const edges = building.navigation_edges.filter(e => e.floor_id === floor.floor_id);
     return { nodes, index, edges, disconnected: new Set(disconnected) };
-  }, [building, floor, disconnected]);
+  }, [building, floor, disconnected, component]);
   const scale = Math.min(size.width / floor.width, size.height / floor.height) * 0.83 * view.zoom;
   const x0 = (size.width - floor.width * scale) / 2 + view.x;
   const y0 = (size.height - floor.height * scale) / 2 + view.y;
@@ -62,7 +64,7 @@ export default function MapView({ building, floor, stage, layers, selected, onSe
     ctx.fillRect(0, 0, floor.width, floor.height);
     if (image?.image) ctx.drawImage(image.image, 0, 0, floor.width, floor.height);
     const graph = stage === 'Graph' || stage === 'Validation';
-    const layersVisible = !['Original', 'Preprocessed'].includes(stage);
+    const layersVisible = !['Original', 'Preprocessed', 'Walkable'].includes(stage);
     const spans = floor as Floor & { wall_spans: [number, number, number][]; blocked_spans: [number, number, number][] };
     if (stage === 'Walls' || (layersVisible && layers.walls)) {
       for (const [values, color] of [[spans.wall_spans, '#ea4c63bb'], [spans.blocked_spans, '#ae45bfcc']] as const) {
@@ -81,7 +83,7 @@ export default function MapView({ building, floor, stage, layers, selected, onSe
     if (stage === 'Semantics') {
       for (const region of building.regions.filter(r => r.floor_id === floor.floor_id)) {
         polygon(region.polygon, true);
-        ctx.fillStyle = region.type === 'corridor' ? '#13aa8b66' : region.type === 'unknown' ? '#e8a34366' : '#6f76ce55';
+        ctx.fillStyle = region.type === 'corridor' ? '#13aa8b66' : region.type === 'unknown' || provisional ? '#e8a34366' : '#6f76ce55';
         ctx.strokeStyle = '#343c70';
         ctx.lineWidth = 1 / scale;
         ctx.fill(); ctx.stroke();
@@ -93,6 +95,7 @@ export default function MapView({ building, floor, stage, layers, selected, onSe
         const a = marks.index.get(edge.source), b = marks.index.get(edge.target);
         if (!a || !b || (a.x === b.x && a.y === b.y)) continue;
         ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+        if (scale < 1) continue;
         const angle = Math.atan2(b.y - a.y, b.x - a.x);
         const x = a.x + (b.x - a.x) * .68, y = a.y + (b.y - a.y) * .68;
         const length = 2.1 / scale;
@@ -100,7 +103,7 @@ export default function MapView({ building, floor, stage, layers, selected, onSe
         ctx.lineTo(x, y);
         ctx.lineTo(x - length * Math.cos(angle + .6), y - length * Math.sin(angle + .6));
       }
-      ctx.lineWidth = .65 / scale; ctx.strokeStyle = '#236e6690'; ctx.stroke();
+      ctx.lineWidth = .65 / scale; ctx.strokeStyle = '#236e6658'; ctx.stroke();
     }
     if (['Openings', 'Semantics', 'Graph', 'Validation'].includes(stage)) {
       for (const portal of building.portals.filter(p => p.floor_id === floor.floor_id)) {
@@ -136,6 +139,27 @@ export default function MapView({ building, floor, stage, layers, selected, onSe
       }
       ctx.fillStyle = color; ctx.fill();
     }
+    if (stage === 'Objects') {
+      ctx.font = `600 ${11 / scale}px system-ui`;
+      ctx.lineWidth = 1.5 / scale;
+      for (const object of objects) {
+        const [x, y, right, bottom] = object.box;
+        ctx.strokeStyle = object.label === 'door' ? '#b46406' : object.label === 'window' ? '#1773c5' : '#7840ac';
+        ctx.strokeRect(x, y, right - x, bottom - y);
+        const label = `${object.label} ${Math.round(object.confidence * 100)}%`;
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(x, y - 13 / scale, ctx.measureText(label).width + 5 / scale, 12 / scale);
+        ctx.fillStyle = ctx.strokeStyle; ctx.fillText(label, x + 2 / scale, y - 3 / scale);
+      }
+    }
+    if (marksPicked.length) {
+      polygon(marksPicked);
+      ctx.strokeStyle = '#c037d1'; ctx.lineWidth = 3 / scale; ctx.stroke();
+      for (const [x, y] of marksPicked) {
+        ctx.beginPath(); ctx.arc(x, y, 5 / scale, 0, 2 * Math.PI);
+        ctx.fillStyle = '#c037d1'; ctx.fill();
+      }
+    }
     for (const path of route?.floor_paths ?? []) {
       if (path.floor_id !== floor.floor_id) continue;
       polygon(path.points);
@@ -148,7 +172,7 @@ export default function MapView({ building, floor, stage, layers, selected, onSe
       ctx.fillStyle = '#ffd578'; ctx.fill();
       ctx.strokeStyle = '#111827'; ctx.lineWidth = 2 / scale; ctx.stroke();
     }
-  }, [building, disconnected, floor, image, layers, marks, route, scale, selected, size, stage, x0, y0]);
+  }, [building, disconnected, floor, image, layers, marks, marksPicked, objects, provisional, route, scale, selected, size, stage, x0, y0]);
 
   function move(event: PointerEvent<HTMLCanvasElement>) {
     if (!drag.current) return;
@@ -163,6 +187,10 @@ export default function MapView({ building, floor, stage, layers, selected, onSe
     if (!previous || previous.moved) return;
     const rect = event.currentTarget.getBoundingClientRect();
     const x = (event.clientX - rect.left - x0) / scale, y = (event.clientY - rect.top - y0) / scale;
+    if (onMark) {
+      if (x >= 0 && x < floor.width && y >= 0 && y < floor.height) onMark([Math.floor(x), Math.floor(y)]);
+      return;
+    }
     let nearest: NavNode | undefined;
     let distance = 16 / scale;
     for (const node of marks.nodes) {
