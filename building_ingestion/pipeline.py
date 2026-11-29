@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from pydantic import AwareDatetime, Field, ValidationError
@@ -24,6 +24,7 @@ class IngestionOptions(Model):
     graph: GraphConfig = Field(default_factory=GraphConfig)
     ocr_provider: OCRProvider | None = Field(default=None, exclude=True)
     require_routable: bool = False
+    on_stage: Callable[[str], None] | None = Field(default=None, exclude=True)
 
 
 def _extra_vertical_edges(connections, nodes, regions):
@@ -69,14 +70,19 @@ def ingest_building(
     if len(floor_corrections) != len(paths) or len({floor.floor_id for floor in floor_corrections}) != len(paths):
         raise NavigationError("SCHEMA_INVALID", "Declare one distinct floor ID per image in input order.")
 
+    on_stage = config.on_stage or (lambda _stage: None)
     graphs = []
     fingerprints = {}
     for path, correction in zip(paths, floor_corrections):
+        on_stage(f"Preprocessing · {correction.floor_id}")
         images = preprocess_floorplan(path, config.preprocessing)
+        on_stage(f"OCR · {correction.floor_id}")
         detections = extract_labels(images.ocr_image, config.ocr, provider=config.ocr_provider)
+        on_stage(f"Semantic mapping · {correction.floor_id}")
         semantic = extract_semantic_map(images, detections, correction, config=config.semantic)
         if config.debug_directory is not None:
             write_floor_diagnostics(images, semantic, config.debug_directory)
+        on_stage(f"Graph generation · {correction.floor_id}")
         graphs.append(build_navigation_graph(semantic, config.graph))
         fingerprints[correction.floor_id] = images.fingerprint
 
@@ -105,6 +111,7 @@ def ingest_building(
         )
     except ValidationError as exc:
         raise NavigationError("SCHEMA_INVALID", f"Invalid building data: {exc}") from exc
+    on_stage("Graph validation")
     report = validate_graph(building)
     building.extraction_warnings.extend(report.warnings)
     if config.require_routable:
