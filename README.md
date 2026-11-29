@@ -1,37 +1,44 @@
-# MargDarshak — Context-Aware Indoor Mobility Assistant
+# MargDarshak — Camera-First Visual Assistance Agent
 
-Voice-first indoor mobility assistant combining floor-plan semantic navigation graphs (**Member 1**), real-time Computer Vision + OCR + IMU localization (**Member 2**), and an accessible Voice-First Mobile/Web Frontend (**Member 3**).
+MargDarshak is a real-time visual assistance prototype for visually impaired users. It observes the live environment from a camera feed (no maps, GPS, or floor plans required), reasons over temporal and spatial context, and speaks concise guidance in **English**, **Hindi**, and **Hinglish**.
 
----
+## Architecture
 
-## Architecture Overview
-
-- **Member 1 (`building_ingestion/`):** Converts floor-plan images into validated `Building` JSON (`schema_version: "1.0"`), computes A* routes across single or multi-floor buildings, respects accessibility/stairs preferences, and generates step-by-step instructions + floor overlays.
-- **Member 2 (`vision/` + `localization/`):** Runs YOLOv8n obstacle/person detection, EasyOCR landmark/room sign recognition, IMU step/heading estimation, confidence scoring, and route-deviation / `PATH_BLOCKED` detection.
-- **Member 3 (`frontend/` + `app_server.py` + `integrated_engine.py`):** Voice-first accessible web app (SpeechRecognition in Hindi/Hinglish/English + SpeechSynthesis TTS + live camera & sensor streaming + interactive floorplan map + demo simulation controls) connected to the unified Member 1 + Member 2 engine.
-
----
+```text
+Camera (OpenCV: webcam / video / phone stream)
+   ├── YOLOv8n Object Detection (zones: left / center / right + distance)
+   ├── Temporal Memory (multi-frame confirmation + approach detection)
+   ├── MiDaS Depth + Spatial Relations (walls, "bottle on table")
+   ├── Stairs State Machine (detected → approaching → on stairs → steps left → end)
+   └── Agent Decision Layer (critical-only alerts + uncertainty phrasing)
+          │
+          ├── Voice Output (EN / HI / Hinglish neural TTS + offline SAPI5 fallback)
+          └── Conversational Vision (hands-free mic STT + auto language adaptation)
+```
 
 ## Quick Start
 
 ```powershell
-# 1. Create and activate virtual environment
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
+# Run with laptop webcam + mic
+.\.venv\Scripts\python.exe main.py
 
-# 2. Install all dependencies (requires Tesseract OCR on system PATH)
-pip install -r requirements.txt
+# Test on a recorded video (e.g., stairs demo)
+.\.venv\Scripts\python.exe main.py --source path\to\video.mp4
 
-# 3. Launch the full integrated MargDarshak app (Member 1 + Member 2 + Member 3)
-uvicorn app_server:app --host 0.0.0.0 --port 8000
-# Open http://localhost:8000 in your browser (or http://<PC_IP>:8000 on phone)
+# Test with a phone camera (IP Webcam app on same Wi-Fi)
+.\.venv\Scripts\python.exe main.py --source http://192.168.1.5:8080/video
 ```
 
----
+### Controls
+- **`Space`** — describe what is in front of you right now
+- **`l`** — switch language (`en` → `hi` → `hinglish`) *(also auto-adapts when speaking!)*
+- **`h`** — toggle debug HUD overlay on/off
+- **`s`** — save screenshot to `screenshots/`
+- **`p`** — pause / resume
+- **`q` / `Esc` / `X`** — quit
 
-## Documentation
+## Running Tests
 
-- [Building JSON Schema](docs/building_schema.md)
-- [Floor-Plan Ingestion](docs/ingestion.md)
-- [Navigation API & Integration](docs/navigation_api.md)
-- [Android On-Device Handoff](docs/android_ondevice.md)
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/ -v
+```
