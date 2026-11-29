@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 
+from .adapters import export_building_graph
 from .errors import NavigationError
 from .fixtures import generate_fixtures
 from .integration import route_from_request
@@ -154,6 +155,10 @@ def _parser():
     route.add_argument("--output", type=Path, default=DEFAULT_OUTPUT / "route.json")
     route.add_argument("--overlay", type=Path)
 
+    export = commands.add_parser("export-graph", help="export the frontend and voice graph JSON")
+    export.add_argument("--building", type=Path, required=True)
+    export.add_argument("--output", type=Path)
+
     demo = commands.add_parser("demo", help="run all fixtures with real Tesseract including two-floor routes")
     demo.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT / "demo")
     schema = commands.add_parser("schema", help="print the building JSON Schema")
@@ -172,6 +177,14 @@ def main(argv: list[str] | None = None) -> int:
             result = validate_graph(load_building(args.building)).model_dump(mode="json")
         elif args.command == "route":
             result = _route(args)
+        elif args.command == "export-graph":
+            if args.output and (
+                args.output.resolve() == args.building.resolve()
+                or (args.output.exists() and args.building.exists() and args.output.samefile(args.building))
+            ):
+                raise NavigationError("SCHEMA_INVALID", "Choose a separate graph export path.")
+            payload = export_building_graph(load_building(args.building))
+            result = {"graph": str(_write_json(args.output, payload))} if args.output else payload
         elif args.command == "demo":
             result = _demo(args.output_dir)
         else:

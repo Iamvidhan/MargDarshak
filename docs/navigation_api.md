@@ -115,3 +115,84 @@ Catch `NavigationError` and serialize `error.detail.model_dump(mode="json")`. It
 | `ACCESSIBLE_ROUTE_UNAVAILABLE` | The location or an otherwise reachable path lacks confirmed accessibility | 422 |
 
 An HTTP handler can load a building by its server-side ID, pass the request body to `route_from_request`, and return the result or the error envelope shown above. An ingestion handler can resolve uploaded image references on the server and call `ingest_building`. Keep file paths and stack traces in service logs when adapting local ingestion failures to HTTP.
+
+## Consumer graph export
+
+`export_building_graph(building)` returns a JSON-compatible dictionary with exactly
+`building` (display name), `version` (building schema version), and `floors`.
+Each floor record has `floor` (numeric level), `nodes`, `connections`, and
+`node_distances_m`. Floors remain distinct in input order even if their levels match.
+This is a separate projection of the validated graph. Continue storing and loading the
+richer `building.json` through the existing API.
+
+- Each node keeps its original ID and integer image coordinates. The origin is at the
+  top left, x increases rightward, and y increases downward. Coordinates are pixels.
+- Room names appear on their access nodes. Exact normalized labels or aliases such
+  as `reception`, `washroom`, `restroom`, `toilet`, `exit`, `main exit`,
+  `entrance` and `main entrance` identify named room types. Conflicting classifications
+  fall back to `room`. Explicit entrance portals mark their endpoints as `entrance`.
+  Stairs and elevator regions map to `stairs` and `lift`. Corridor and lobby
+  nodes use `corridor`. Other intermediate nodes use `waypoint`, with their ID
+  as the fallback name when no semantic label is assigned to that node.
+- Each `[source, target, cost]` is a **directed** arc. A bidirectional connection appears
+  twice. Consumers must follow the listed direction. Unavailable doors contribute no
+  arc. Cost is the stored routing weight in relative units.
+- `node_distances_m` is empty when the floor lacks a measured scale. Otherwise it contains
+  each directed edge's Euclidean pixel length multiplied by `metres_per_pixel`. The
+  internal schema has no separate measured edge-distance field. Keys join the two
+  IDs with a hyphen. Escape any hyphens inside an ID as `%2D` before joining so keys
+  remain unambiguous.
+- This format carries horizontal arcs only. It has no fields for vertical links or
+  per-edge accessibility metadata. Use the internal building or route API for
+  cross-floor and accessibility-aware planning. The export preserves landing nodes,
+  and the original building retains links, accessibility, and provenance.
+
+### CLI and real fixture example
+
+```bash
+python -m building_ingestion.cli export-graph \
+  --building navigation-output/building.json --output navigation-output/graph.json
+```
+
+Omit `--output` to emit the graph directly on stdout. The separate path keeps the
+building file intact. The generated example at `navigation-output/api-example/graph.json`
+comes from ingesting the rendered simple floor with Tesseract and its supplied
+corrections. Its one floor has 833 nodes, 5,878 directed connections, and an empty
+distance object. Here is an excerpt containing two connected waypoints.
+
+```json
+{
+  "building": "simple",
+  "version": "1.0",
+  "floors": [
+    {
+      "floor": 1,
+      "nodes": [
+        {"id": "f1:grid:0:56:40", "type": "waypoint", "name": "f1:grid:0:56:40", "x": 56, "y": 40},
+        {"id": "f1:grid:0:64:40", "type": "waypoint", "name": "f1:grid:0:64:40", "x": 64, "y": 40}
+      ],
+      "connections": [
+        ["f1:grid:0:56:40", "f1:grid:0:64:40", 8.0],
+        ["f1:grid:0:64:40", "f1:grid:0:56:40", 8.0]
+      ],
+      "node_distances_m": {}
+    }
+  ]
+}
+```
+
+### FastAPI router
+
+Install the optional `http` extra (`pip install '.[http]'`) and mount the router
+in the host application. The host supplies a synchronous building resolver that
+returns a `Building` or `None` for an unknown ID.
+
+```python
+from building_ingestion.http import create_navigation_router
+
+app.include_router(create_navigation_router(buildings.get))
+```
+
+`GET /api/navigation/buildings/{building_id}/graph` returns the export directly
+as `application/json`. Unknown IDs return `404` with `BUILDING_NOT_FOUND`.
+A navigation validation error returns `422` with its error code.
