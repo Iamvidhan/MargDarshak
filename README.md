@@ -24,7 +24,7 @@ Camera (OpenCV: webcam / video / phone stream)
 docker compose up --build
 ```
 
-Then open **`https://localhost:8000`** (or `https://<your-laptop-ip>:8000` on your phone Chrome).
+Then open **`http://localhost:8000`** (works directly in Chrome with zero API keys or `.env` file needed).
 
 ### Option 2: Local Python Virtual Environment
 

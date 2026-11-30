@@ -4,6 +4,9 @@ services:
     container_name: margdarshak-app
     ports:
       - "8000:8000"
+    environment:
+      - PORT=8000
+      - MARGDARSHAK_HTTP=1
     volumes:
       - torch_hub_cache:/app/.torch_hub
       - tts_cache:/app/.tts_cache
