@@ -1,0 +1,14 @@
+services:
+  margdarshak:
+    build: .
+    container_name: margdarshak-app
+    ports:
+      - "8000:8000"
+    volumes:
+      - torch_hub_cache:/app/.torch_hub
+      - tts_cache:/app/.tts_cache
+    restart: unless-stopped
+
+volumes:
+  torch_hub_cache:
+  tts_cache:

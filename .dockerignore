@@ -1,0 +1,12 @@
+.venv/
+.git/
+__pycache__/
+.pytest_cache/
+.torch_hub/
+.tts_cache/
+.certs/
+.yolo_config/
+screenshots/
+*.pyc
+.vscode/
+.idea/

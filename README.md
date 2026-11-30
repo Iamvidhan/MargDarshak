@@ -18,6 +18,16 @@ Camera (OpenCV: webcam / video / phone stream)
 
 ## Quick Start
 
+### Option 1: One-Command Docker Start (Recommended)
+
+```bash
+docker compose up --build
+```
+
+Then open **`https://localhost:8000`** (or `https://<your-laptop-ip>:8000` on your phone Chrome).
+
+### Option 2: Local Python Virtual Environment
+
 ```powershell
 # Run with laptop webcam + mic
 .\.venv\Scripts\python.exe main.py
