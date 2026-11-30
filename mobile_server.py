@@ -123,13 +123,24 @@ class PipelineHolder:
 
 
 _pipeline: PipelineHolder | None = None
+_pipeline_loading = False
+_pipeline_lock = threading.Lock()
 
 
 def get_pipeline() -> PipelineHolder:
     global _pipeline
-    if _pipeline is None:
-        _pipeline = PipelineHolder()
+    with _pipeline_lock:
+        if _pipeline is None:
+            _pipeline = PipelineHolder()
     return _pipeline
+
+
+def _warm_pipeline_async() -> None:
+    global _pipeline_loading
+    if _pipeline is not None or _pipeline_loading:
+        return
+    _pipeline_loading = True
+    threading.Thread(target=get_pipeline, name="MargDarshak-Warmup", daemon=True).start()
 
 
 # ---------------------------------------------------------------------------
@@ -158,6 +169,20 @@ async def process_frame(
     frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if frame is None:
         return JSONResponse({"error": "invalid_image"}, status_code=400)
+
+    if _pipeline is None:
+        _warm_pipeline_async()
+        return JSONResponse(
+            {
+                "event": "WARMING_UP",
+                "message": "",
+                "should_speak": False,
+                "interrupt": False,
+                "language": language,
+                "stairs_phase": "NONE",
+                "boxes": [],
+            }
+        )
 
     pipe = get_pipeline()
     with pipe.lock:
@@ -433,33 +458,36 @@ MOBILE_HTML = """<!DOCTYPE html>
 def main() -> None:
     import sys
 
-    use_http = "--http" in sys.argv
+    port = int(os.environ.get("PORT", "8000"))
+    is_cloud = bool(os.environ.get("SPACE_ID")) or os.environ.get("MARGDARSHAK_HTTP") == "1"
+    use_http = ("--http" in sys.argv) or is_cloud
     ip = get_local_ip()
+
+    # Warm up models in background so GET / opens immediately even on cold start
+    _warm_pipeline_async()
+
     if use_http:
         print("\n" + "=" * 58)
         print("  MargDarshak Mobile Server (HTTP Mode)")
         print("=" * 58)
-        print(f"  Phone Chrome (via USB adb reverse): http://localhost:8000")
-        print(f"  Or LAN URL (with chrome://flags):   http://{ip}:8000")
+        print(f"  Local / Cloud Port: {port}")
+        print(f"  LAN URL (with chrome://flags):   http://{ip}:{port}")
         print("=" * 58 + "\n")
-        get_pipeline()
-        uvicorn.run(app, host="0.0.0.0", port=8000, log_level="warning")
+        uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
         return
 
     cert_path, key_path = ensure_self_signed_cert()
     print("\n" + "=" * 58)
     print("  MargDarshak Mobile Server — Ready for Phone Demo")
     print("=" * 58)
-    print(f"  Open on your phone Chrome:  https://{ip}:8000")
+    print(f"  Open on your phone Chrome:  https://{ip}:{port}")
     print("  (Tap 'Advanced → Proceed' once for the local HTTPS cert)")
     print("=" * 58 + "\n")
 
-    # Pre-warm pipeline before accepting frames
-    get_pipeline()
     uvicorn.run(
         app,
         host="0.0.0.0",
-        port=8000,
+        port=port,
         ssl_certfile=cert_path,
         ssl_keyfile=key_path,
         log_level="warning",
